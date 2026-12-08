@@ -1,26 +1,83 @@
-# Builds LogHunter on Windows and Linux at every push, and publishes a release for every v* tag.
+# Builds LogHunter on Windows and Linux, and publishes a release at every push to main.
+#
+# Version of the release:
+#   - VERSION in CMakeLists.txt, if no release has that version (or a higher one) yet
+#   - otherwise the latest release with its patch number + 1 (0.0.2 -> 0.0.3 -> 0.0.4...).
+# To publish a minor or major version, raise VERSION in CMakeLists.txt (e.g. 0.1.0) and push.
+# The chosen version is written into CMakeLists.txt on the runners only (nothing is committed),
+# so the executable, the package names and the release always carry the same number.
 name: Build
 
 on:
   push:
     branches: [main]
-    tags: ['v*']
+    paths-ignore:
+      - '**.md'
+      - '.gitignore'
   pull_request:
   workflow_dispatch:
 
+# Pull requests: a new push cancels the build in progress.
+# main: runs wait for each other, so two quick pushes never get the same version.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
 
 jobs:
+  # ── Version: picked from CMakeLists.txt and the existing release tags ──────
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.pick.outputs.version }}
+      tag: ${{ steps.pick.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # all tags, to find the latest release
+
+      - name: Pick the version
+        id: pick
+        run: |
+          releases() { git tag --list "$@" | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sed 's/^v//' | sort -V || true; }
+
+          base=$(sed -nE 's/^ +VERSION +([0-9]+\.[0-9]+\.[0-9]+) *$/\1/p' CMakeLists.txt | head -n 1)
+          if [ -z "$base" ]; then echo "::error::Could not read the version from CMakeLists.txt."; exit 1; fi
+
+          # A re-run on a commit that already has its release keeps that version.
+          here=$(releases --points-at HEAD | tail -n 1)
+          latest=$(releases | tail -n 1)
+          if [ -n "$here" ]; then
+            version=$here
+          elif [ -z "$latest" ]; then
+            version=$base
+          elif [ "$base" != "$latest" ] && [ "$(printf '%s\n%s\n' "$base" "$latest" | sort -V | tail -n 1)" = "$base" ]; then
+            version=$base
+          else
+            IFS=. read -r major minor patch <<< "$latest"
+            version="$major.$minor.$((patch + 1))"
+          fi
+
+          echo "Version: $version (CMakeLists.txt: $base, latest release: ${latest:-none})"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+
   # ── Windows: MSVC, official Qt ─────────────────────────────────────────────
   windows:
+    needs: version
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Set the version
+        shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          sed -i -E "0,/^( +VERSION +)[0-9]+\.[0-9]+\.[0-9]+( *)$/s//\1$VERSION\2/" CMakeLists.txt
+          grep -qE "^ +VERSION +$VERSION *$" CMakeLists.txt || { echo "::error::Could not set the version in CMakeLists.txt."; exit 1; }
 
       - uses: ilammy/msvc-dev-cmd@v1
         with:
@@ -55,6 +112,7 @@ jobs:
 
   # ── Linux: GCC, Qt of Debian trixie ────────────────────────────────────────
   linux:
+    needs: version
     runs-on: ubuntu-latest
     container: debian:trixie
     steps:
@@ -65,6 +123,14 @@ jobs:
             qt6-base-dev qt6-svg-dev qt6-tools-dev qt6-tools-dev-tools qt6-l10n-tools libgl-dev
 
       - uses: actions/checkout@v4
+
+      - name: Set the version
+        shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          sed -i -E "0,/^( +VERSION +)[0-9]+\.[0-9]+\.[0-9]+( *)$/s//\1$VERSION\2/" CMakeLists.txt
+          grep -qE "^ +VERSION +$VERSION *$" CMakeLists.txt || { echo "::error::Could not set the version in CMakeLists.txt."; exit 1; }
 
       - name: Configure
         run: cmake --preset linux-release
@@ -83,30 +149,48 @@ jobs:
             dist/*.sha256
           if-no-files-found: error
 
-  # ── Release: only for a v* tag ─────────────────────────────────────────────
+  # ── Release: every push to main, once both builds succeeded ────────────────
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [windows, linux]
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: [version, windows, linux]
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: write  # needed to create the tag and the release
     steps:
       - uses: actions/checkout@v4
-
-      - name: Check the version
-        run: |
-          version=$(sed -nE 's/^ *VERSION ([0-9.]+)$/\1/p' CMakeLists.txt | head -n 1)
-          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
-            echo "::error::The tag $GITHUB_REF_NAME does not match the version $version of CMakeLists.txt."
-            exit 1
-          fi
+        with:
+          fetch-depth: 0  # the commits since the previous release, for the notes
 
       - uses: actions/download-artifact@v4
         with:
           path: packages
           merge-multiple: true
 
+      # Creates the tag on the pushed commit and the release, with the list of commits since the
+      # previous release as notes on a re-run, replaces the files of the existing release.
+      # (--generate-notes only lists merged pull requests, so it stays empty with direct pushes.)
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" packages/* --title "LogHunter ${GITHUB_REF_NAME#v}" --generate-notes
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.version.outputs.tag }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" packages/* --clobber
+            exit 0
+          fi
+
+          previous=$(git tag --list 'v*' --merged HEAD --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | grep -vx "$TAG" | head -n 1 || true)
+          {
+            echo '## Changes'
+            echo
+            git log ${previous:+"$previous..HEAD"} --no-merges --pretty=format:'- %s (%h)'
+            echo
+            if [ -n "$previous" ]; then
+              echo
+              echo "**Full changelog:** https://github.com/$GITHUB_REPOSITORY/compare/$previous...$TAG"
+            fi
+          } > "$RUNNER_TEMP/notes.md"
+
+          gh release create "$TAG" packages/* --target "$GITHUB_SHA" --title "LogHunter $VERSION" --notes-file "$RUNNER_TEMP/notes.md"
